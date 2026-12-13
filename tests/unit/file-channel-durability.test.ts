@@ -142,6 +142,17 @@ describe("spectrum > FileChannel memory is bounded", () => {
 		expect(dropped + kept.length).toBe(1000);
 	});
 
+	it("writes the drop notice when the very first line is dropped", async () => {
+		const file = path.join(dir, "app.log");
+		const channel = new FileChannel({ path: file, maxBufferBytes: 128 });
+		channel.write(entry("x".repeat(256)));
+		await channel.close();
+
+		const lines = fs.readFileSync(file, "utf8").trim().split("\n");
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain("FileChannel dropped 1 line(s)");
+	});
+
 	it("accepts lines again once the destination has caught up", async () => {
 		const file = path.join(dir, "app.log");
 		const channel = new FileChannel({ path: file, maxBufferBytes: 4096 });

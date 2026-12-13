@@ -140,10 +140,12 @@ export class FileChannel implements LogChannel {
 		const bytes = Buffer.byteLength(line, "utf8");
 		if (this.#pendingBytes + bytes > this.#maxBuffer) {
 			this.#dropped += 1;
-			return;
+		} else {
+			this.#queue.push({ line, bytes });
+			this.#pendingBytes += bytes;
 		}
-		this.#queue.push({ line, bytes });
-		this.#pendingBytes += bytes;
+		// A drop needs the pump too: with no pump running, nothing else would
+		// ever write its notice, and close() would find nothing to wait for.
 		FileChannel.#track(this.#ref);
 		this.#kick();
 	}
