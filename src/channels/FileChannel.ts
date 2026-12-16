@@ -12,6 +12,12 @@
  * costs bounded memory (past `maxBufferBytes` lines are dropped and counted,
  * and the count is written once the queue drains).
  *
+ * Several processes may append to one path (a cluster, PM2): the rotation is
+ * decided on the file's real size, one rotation runs at a time through a
+ * `<path>.lock` file next to the log, and a process whose live file another
+ * one already rotated reopens the new file instead of rotating again, so no
+ * generation is ever renamed over.
+ *
  * @implements MISS-14, MISS-15
  */
 
@@ -53,6 +59,19 @@ const fstatFd = promisify(fs.fstat);
 /** How much of the queue goes to the kernel in one write. */
 const CHUNK_BYTES = 64 * 1024;
 
+/**
+ * A rotation takes milliseconds: a lock older than this was left by a process
+ * that died while rotating, and is taken over.
+ */
+const LOCK_STALE_MS = 10_000;
+/** How long a rotation waits for another process's before giving up. */
+const LOCK_WAIT_MS = 15_000;
+const LOCK_RETRY_MS = 5;
+
+function hasCode(err: unknown, code: string): boolean {
+	return err instanceof Error && "code" in err && err.code === code;
+}
+
 interface Queued {
 	line: string;
 	bytes: number;
@@ -83,7 +102,7 @@ export class FileChannel implements LogChannel {
 	readonly #maxFiles: number;
 	readonly #maxBuffer: number;
 	#fd: number | null = null;
-	/** Bytes in the live file, as far as this channel has written them. */
+	/** Bytes in the live file: its size at the last check, plus what this channel wrote since. */
 	#currentSize = 0;
 	/** Lines accepted and not yet handed to the kernel. */
 	#queue: Queued[] = [];
@@ -169,6 +188,7 @@ export class FileChannel implements LogChannel {
 				this.#discardQueue("could not be opened");
 				return;
 			}
+			await this.#refreshSize();
 			const chunk = this.#takeChunk();
 			if (chunk === null) {
 				await this.#rotate();
@@ -222,6 +242,21 @@ export class FileChannel implements LogChannel {
 		}
 	}
 
+	/**
+	 * Read the live file's size again: another process appending to the same
+	 * path grows it too, and a count of this channel's own writes alone let
+	 * every writer go past `maxSizeBytes`.
+	 */
+	async #refreshSize(): Promise<void> {
+		const fd = this.#fd;
+		if (this.#fdGiven || fd === null) return;
+		try {
+			this.#currentSize = (await fstatFd(fd)).size;
+		} catch {
+			// Keep the count of what this channel wrote.
+		}
+	}
+
 	async #writeChunk(text: string, bytes: number): Promise<void> {
 		const fd = this.#fd;
 		if (fd === null) return;
@@ -247,12 +282,25 @@ export class FileChannel implements LogChannel {
 		}
 	}
 
-	/** Shift the generations up and leave the live path free for a new file. */
+	/**
+	 * Shift the generations up and leave the live path free for a new file.
+	 *
+	 * Under the rotation lock, and only if the open file is still the one at
+	 * the live path: when another process rotated it first, the file is just
+	 * reopened. Two rotations that interleaved used to move a generation the
+	 * other had just made over an existing one, and lose it.
+	 */
 	async #rotate(): Promise<void> {
 		const fd = this.#fd;
 		this.#fd = null;
-		if (fd !== null) await closeFd(fd).catch(() => undefined);
+		const lock = await this.#acquireRotationLock();
 		try {
+			if (fd !== null) {
+				const live = await this.#isLiveFile(fd);
+				await closeFd(fd).catch(() => undefined);
+				if (!live) return;
+			}
+			if (lock === null) throw new Error("rotation lock not acquired");
 			if (this.#maxFiles === 1) {
 				// No generation is kept: the live file starts over.
 				await fsp.rm(this.#filePath, { force: true });
@@ -272,6 +320,56 @@ export class FileChannel implements LogChannel {
 				`[Spectrum] FileChannel: rotation failed for '${this.#filePath}', writing on past maxSizeBytes\n`,
 			);
 			this.#skipRotation = true;
+		} finally {
+			if (lock !== null)
+				await fsp.rm(lock, { force: true }).catch(() => undefined);
+		}
+	}
+
+	/** Whether `fd` is still the file at the live path, not a generation another process renamed it to. */
+	async #isLiveFile(fd: number): Promise<boolean> {
+		let open: fs.Stats;
+		try {
+			open = await fstatFd(fd);
+		} catch {
+			return true;
+		}
+		try {
+			const live = await fsp.stat(this.#filePath);
+			return live.ino === open.ino && live.dev === open.dev;
+		} catch (err) {
+			// Renamed away and not created again yet: rotated elsewhere.
+			return !hasCode(err, "ENOENT");
+		}
+	}
+
+	/**
+	 * Create `<path>.lock` exclusively, waiting for another process's rotation
+	 * to end; `null` when it cannot be had. A lock older than
+	 * {@link LOCK_STALE_MS} is taken over. Two processes taking over the same
+	 * stale lock at once can both rotate: that needs a crash in the middle of a
+	 * rotation first, and costs at most one generation.
+	 */
+	async #acquireRotationLock(): Promise<string | null> {
+		const lock = `${this.#filePath}.lock`;
+		const deadline = Date.now() + LOCK_WAIT_MS;
+		for (;;) {
+			try {
+				await closeFd(await openFd(lock, "wx"));
+				return lock;
+			} catch (err) {
+				if (!hasCode(err, "EEXIST")) return null;
+			}
+			const age = await fsp
+				.stat(lock)
+				.then((stats) => Date.now() - stats.mtimeMs)
+				.catch(() => 0); // released meanwhile: try again
+			if (age > LOCK_STALE_MS) {
+				await fsp.rm(lock, { force: true }).catch(() => undefined);
+				continue;
+			}
+			if (Date.now() >= deadline) return null;
+			await new Promise<void>((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
 		}
 	}
 
