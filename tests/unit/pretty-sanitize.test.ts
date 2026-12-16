@@ -19,7 +19,24 @@ const HOSTILE: Array<[string, number]> = [
 	["8-bit OSC", 0x9d],
 	["line separator", 0x2028],
 	["paragraph separator", 0x2029],
+	["arabic letter mark", 0x061c],
+	["left-to-right mark", 0x200e],
+	["right-to-left mark", 0x200f],
+	["left-to-right embedding", 0x202a],
+	["right-to-left embedding", 0x202b],
+	["pop directional formatting", 0x202c],
+	["left-to-right override", 0x202d],
+	["right-to-left override", 0x202e],
+	["left-to-right isolate", 0x2066],
+	["right-to-left isolate", 0x2067],
+	["first strong isolate", 0x2068],
+	["pop directional isolate", 0x2069],
 ];
+
+const BIDI = new Set([
+	0x061c, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066,
+	0x2067, 0x2068, 0x2069,
+]);
 
 function unsafeCodePoints(text: string): number[] {
 	const found: number[] = [];
@@ -29,7 +46,8 @@ function unsafeCodePoints(text: string): number[] {
 			(code < 0x20 && code !== 0x09 && code !== 0x0a) ||
 			(code >= 0x7f && code <= 0x9f) ||
 			code === 0x2028 ||
-			code === 0x2029
+			code === 0x2029 ||
+			BIDI.has(code)
 		) {
 			found.push(code);
 		}
@@ -86,6 +104,12 @@ describe("spectrum > pretty output escapes every control a terminal acts on", ()
 	it("writes an escaped control as its code point", () => {
 		expect(render({ message: `x${ch(0x9b)}2J` })).toContain("x\\u009b2J");
 		expect(render({ name: `y${ch(0x2028)}z` })).toContain("y\\u2028z");
+	});
+
+	it("escapes a right-to-left override so the line cannot read reversed", () => {
+		const out = render({ message: `user ${ch(0x202e)}nimda logged in` });
+		expect(out).toContain("user \\u202enimda logged in");
+		expect(out).not.toContain(ch(0x202e));
 	});
 
 	it("leaves tabs and printable text alone", () => {
