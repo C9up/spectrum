@@ -253,11 +253,11 @@ const RESERVED_ENTRY_KEYS = new Set<string>([
 	"data",
 ]);
 
-/** Root-level merged fields (everything that is not a structural LogEntry key). */
 export function isReservedEntryKey(key: string): boolean {
 	return RESERVED_ENTRY_KEYS.has(key);
 }
 
+/** Root-level merged fields (everything that is not a structural LogEntry key). */
 export function logEntryExtras(entry: LogEntry): Record<string, unknown> {
 	// Null prototype: a merged key named `__proto__` is a field to write, and
 	// assigned on an ordinary object it set the prototype and vanished.
