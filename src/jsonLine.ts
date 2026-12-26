@@ -11,6 +11,7 @@
  */
 
 import { hostname } from "node:os";
+import { epochOf } from "./clock.js";
 import { E_SPECTRUM_INVALID_LINE_OPTIONS } from "./errors.js";
 import {
 	DEFAULT_STRINGIFY_LIMITS,
@@ -18,7 +19,11 @@ import {
 	stringifyRecord,
 } from "./stringify.js";
 import type { LogEntry, LogLevel } from "./types.js";
-import { LOG_LEVEL_ORDER, logEntryExtras } from "./types.js";
+import {
+	isReservedEntryKey,
+	LOG_LEVEL_ORDER,
+	logEntryExtras,
+} from "./types.js";
 
 /**
  * How `time` is written: `'epoch'` (ms, the default), `'iso'`, `'unix'`
@@ -170,7 +175,7 @@ function guardFormatters(formatters: LineFormatters): LineFormatters {
 function timeFragment(option: TimestampOption, iso: string): string {
 	if (option === false) return "";
 	if (typeof option === "function") return String(option());
-	const ms = Date.parse(iso);
+	const ms = epochOf(iso);
 	// A hand-built entry may carry a timestamp that is no date: written as
 	// given rather than as `NaN`, which is not JSON and would break the line.
 	if (option === "iso" || !Number.isFinite(ms)) {
@@ -185,9 +190,99 @@ function inner(json: string): string {
 	return json.slice(1, -1);
 }
 
+/** `JSON.stringify` of a string; a short plain one needs no escaping pass. */
+function quote(text: string): string {
+	if (text.length > 64) return JSON.stringify(text);
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		// Controls, the quote, the backslash, and lone surrogates.
+		if (code < 0x20 || code === 0x22 || code === 0x5c || code >= 0xd800) {
+			return JSON.stringify(text);
+		}
+	}
+	return `"${text}"`;
+}
+
+/** `,"key":value`, or "" when JSON leaves the value out. */
+function field(key: string, value: unknown, limits: StringifyLimits): string {
+	switch (typeof value) {
+		case "string":
+			return `,${quote(key)}:${quote(value)}`;
+		case "number":
+			return `,${quote(key)}:${Number.isFinite(value) ? value : "null"}`;
+		case "boolean":
+			return `,${quote(key)}:${value}`;
+		case "undefined":
+			return "";
+		default: {
+			// Under its own key, which a `toJSON(key)` is given.
+			const written = inner(stringifyRecord({ [key]: value }, limits));
+			return written === "" ? "" : `,${written}`;
+		}
+	}
+}
+
+/** What a set of line options writes the same way on every line. */
+interface LineTemplate {
+	/** `base`, serialised: `,"pid":4242,"hostname":"web-1"`. */
+	base: string;
+	baseKeys: ReadonlySet<string>;
+}
+
+/** `null`: these options need {@link generalLine}. */
+const templates = new WeakMap<JsonLineOptions, LineTemplate | null>();
+
+function templateOf(options: JsonLineOptions): LineTemplate | null {
+	const known = templates.get(options);
+	if (known !== undefined) return known;
+	const { formatters, messageKey, limits } = options;
+	const base = options.base ?? {};
+	const baseKeys = new Set(Object.keys(base));
+	const clashes = ["level", "time", "module", "correlationId", "data"].some(
+		(key) => baseKeys.has(key) || key === messageKey,
+	);
+	let template: LineTemplate | null = null;
+	if (
+		formatters.level === undefined &&
+		formatters.log === undefined &&
+		!clashes &&
+		!baseKeys.has(messageKey)
+	) {
+		let written = "";
+		for (const key of baseKeys) written += field(key, base[key], limits);
+		template = { base: written, baseKeys };
+	}
+	templates.set(options, template);
+	return template;
+}
+
+function startsWithDigit(key: string): boolean {
+	const code = key.charCodeAt(0);
+	return code >= 0x30 && code <= 0x39;
+}
+
 /** One JSON line (no trailing newline) for an entry. */
 export function jsonLine(entry: LogEntry): string {
 	const options = lineOptionsFor(entry);
+	const template = templateOf(options);
+	if (template === null) return generalLine(entry, options);
+	const { limits, messageKey } = options;
+
+	let extras = "";
+	for (const key of Object.keys(entry)) {
+		if (isReservedEntryKey(key) || key === "time" || key === messageKey)
+			continue;
+		// A field that replaces one of `base` takes its place in the line, and an
+		// object lists its integer-like keys before all others.
+		if (template.baseKeys.has(key) || startsWithDigit(key))
+			return generalLine(entry, options);
+		extras += field(key, entry[key], limits);
+	}
+	return `{"level":${LOG_LEVEL_ORDER[entry.level]}${timeFragment(options.timestamp, entry.timestamp)}${template.base}${field("module", entry.module, limits)}${field("correlationId", entry.correlationId, limits)}${field("data", entry.data, limits)}${extras}${field(messageKey, entry.message, limits)}}`;
+}
+
+/** The line, field by field, for options or entries no template covers. */
+function generalLine(entry: LogEntry, options: JsonLineOptions): string {
 	const number = LOG_LEVEL_ORDER[entry.level];
 	const levelPart = options.formatters.level
 		? options.formatters.level(entry.level, number)

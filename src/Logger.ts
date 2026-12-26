@@ -13,6 +13,7 @@
  * @implements FR54, FR55, FR56, FR58
  */
 
+import { nowIso } from "./clock.js";
 import {
 	E_SPECTRUM_INVALID_STRINGIFY_LIMIT,
 	E_SPECTRUM_UNSUPPORTED_OPTION,
@@ -197,6 +198,12 @@ export class Logger {
 	 * anything away from the defaults.
 	 */
 	readonly #lineOptions: JsonLineOptions | undefined;
+	/** The serializers by key, built once: a line only looks its fields up. */
+	readonly #serializers: Record<string, LogSerializer>;
+	readonly #serializerKeys: readonly string[];
+	/** The level `#rank` was resolved for, so a dropped call costs one compare. */
+	#rankedLevel: LogLevelWithSilent | undefined;
+	#rank = 0;
 
 	constructor(
 		config: LogConfig,
@@ -220,6 +227,13 @@ export class Logger {
 		this.#redactPaths = redactPathsOf(this.#config.redact);
 		this.#redactAction = redactAction(this.#config.redact);
 		this.#lineOptions = lineOptions(this.#config);
+		this.#serializers = serializerBag(this.#config.serializers);
+		const { errorKey } = this.#config;
+		// The error key takes the `err` serializer unless it has its own.
+		if (errorKey !== undefined && this.#serializers[errorKey] === undefined) {
+			this.#serializers[errorKey] = this.#serializers.err ?? serializeError;
+		}
+		this.#serializerKeys = Object.keys(this.#serializers);
 	}
 
 	/** Whether the logger is enabled. When false every log call is a no-op. */
@@ -419,11 +433,23 @@ export class Logger {
 	 */
 	#threshold(): number {
 		const modules = this.#config.modules;
-		const override =
-			modules !== undefined && Object.hasOwn(modules, this.#module)
-				? modules[this.#module]
-				: undefined;
-		const raw = isLogLevelWithSilent(override) ? override : this.level;
+		if (modules === undefined) {
+			const level = this.level;
+			if (level !== this.#rankedLevel) {
+				this.#rank = this.#thresholdOf(level);
+				this.#rankedLevel = level;
+			}
+			return this.#rank;
+		}
+		const override = Object.hasOwn(modules, this.#module)
+			? modules[this.#module]
+			: undefined;
+		return this.#thresholdOf(
+			isLogLevelWithSilent(override) ? override : this.level,
+		);
+	}
+
+	#thresholdOf(raw: LogLevelWithSilent): number {
 		if (raw === "silent") return levelThreshold("silent");
 		if (isLogLevel(raw)) return LOG_LEVEL_ORDER[raw];
 		return LOG_LEVEL_ORDER.info;
@@ -446,13 +472,13 @@ export class Logger {
 	#resolveArgs(
 		arg0: unknown,
 		rest: unknown[],
-	): { message: string; mergingObject?: Record<string, unknown> } {
+	): { message: string; mergingObject: Record<string, unknown> | undefined } {
 		const { message, mergingObject, given } = this.#splitArgs(arg0, rest);
 		// The prefix goes on a message the call gave, as upstream's does.
 		const prefix = this.#config.msgPrefix;
 		return {
 			message: prefix !== undefined && given ? prefix + message : message,
-			...(mergingObject !== undefined ? { mergingObject } : {}),
+			mergingObject,
 		};
 	}
 
@@ -522,18 +548,26 @@ export class Logger {
 	#interpolated(value: unknown): string {
 		let out: unknown = value;
 		if (value instanceof Error) out = serializeError(value);
-		else if (isMergeableObject(value)) out = this.#applySerializers(value);
+		else if (
+			isMergeableObject(value) &&
+			this.#serializerKeys.some((key) => Object.hasOwn(value, key))
+		) {
+			// Copied only when a serializer applies: a copy is not the object a
+			// circular reference points back to.
+			out = this.#applySerializers({ ...value });
+		}
 		out = this.#redactValue(out);
 		return stringifyValue(out, this.#lineOptions?.limits) ?? "undefined";
 	}
 
 	/** The merging object with the mixin's fields; the merging object wins by default. */
 	#withMixin(
-		mergingObject: Record<string, unknown>,
+		given: Record<string, unknown> | undefined,
 		level: LogLevel,
-	): Record<string, unknown> {
+	): Record<string, unknown> | undefined {
 		const mixin = this.#config.mixin;
-		if (mixin === undefined) return mergingObject;
+		if (mixin === undefined) return given;
+		const mergingObject = given ?? {};
 		const mixed: unknown = mixin(mergingObject, LOG_LEVEL_ORDER[level], this);
 		const mixinObject = isMergeableObject(mixed) ? mixed : {};
 		const strategy = this.#config.mixinMergeStrategy;
@@ -542,20 +576,14 @@ export class Logger {
 			: { ...mixinObject, ...mergingObject };
 	}
 
+	/** Run the serializers on `bag`, in place: the caller hands in its own copy. */
 	#applySerializers(bag: Record<string, unknown>): Record<string, unknown> {
-		const serializers = serializerBag(this.#config.serializers);
-		const errorKey = this.#config.errorKey ?? "err";
-		let out: Record<string, unknown> | null = null;
-		for (const key of Object.keys(bag)) {
-			// The error key takes the `err` serializer unless it has its own.
-			const serializer =
-				serializers[key] ?? (key === errorKey ? serializers.err : undefined);
-			if (serializer !== undefined) {
-				if (!out) out = { ...bag };
-				out[key] = serializer(bag[key]);
-			}
+		for (const key of this.#serializerKeys) {
+			if (!Object.hasOwn(bag, key)) continue;
+			const serializer = this.#serializers[key];
+			if (serializer !== undefined) bag[key] = serializer(bag[key]);
 		}
-		return out ?? bag;
+		return bag;
 	}
 
 	#applyRedact(bag: Record<string, unknown>): Record<string, unknown> {
@@ -593,30 +621,30 @@ export class Logger {
 		}
 
 		const { message, mergingObject } = this.#resolveArgs(arg0, rest);
-		const merged = this.#withMixin(mergingObject ?? {}, level);
+		const merged = this.#withMixin(mergingObject, level);
 
-		let bag: Record<string, unknown> = {
-			// The name a multi-logger config gave this logger. It was assigned by
-			// the manager and then read by nothing, so two loggers writing to the
-			// same destination produced lines with no way to tell them apart.
-			// pino carries it as a binding; a merging object still wins over it.
-			...(this.#config.name !== undefined ? { name: this.#config.name } : {}),
-			...this.#bindings,
-			...merged,
-		};
-		bag = this.#applySerializers(bag);
-		bag = this.#applyRedact(bag);
+		// The name a multi-logger config gave this logger is a binding, as pino
+		// carries it: a merging object still wins over it.
+		const name = this.#config.name;
+		const bag: Record<string, unknown> =
+			name !== undefined
+				? { name, ...this.#bindings, ...merged }
+				: { ...this.#bindings, ...merged };
+		this.#applySerializers(bag);
 
 		// Structural fields are assigned AFTER the merged bag so a merging object
 		// can never overwrite level/module/timestamp (log-injection hardening).
-		const entry: LogEntry = {
-			...bag,
-			level,
-			message,
-			module: this.#module,
-			correlationId: this.#correlationId,
-			timestamp: new Date().toISOString(),
-		};
+		// The bag is this call's own copy, so it becomes the entry as it is.
+		const entry: LogEntry = Object.assign(
+			this.#redactPaths.length === 0 ? bag : this.#applyRedact(bag),
+			{
+				level,
+				message,
+				module: this.#module,
+				correlationId: this.#correlationId,
+				timestamp: nowIso(),
+			},
+		);
 
 		if (this.#lineOptions !== undefined) {
 			attachLineOptions(entry, this.#lineOptions);
