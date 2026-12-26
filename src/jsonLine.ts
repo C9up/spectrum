@@ -172,7 +172,7 @@ function guardFormatters(formatters: LineFormatters): LineFormatters {
 }
 
 /** The `,"time":…` fragment, or "" when time is not written. */
-function timeFragment(option: TimestampOption, iso: string): string {
+export function timeFragment(option: TimestampOption, iso: string): string {
 	if (option === false) return "";
 	if (typeof option === "function") return String(option());
 	const ms = epochOf(iso);
@@ -203,18 +203,36 @@ function quote(text: string): string {
 	return `"${text}"`;
 }
 
+/** What comes before a field's value: `,"key":`. */
+export function labelOf(key: string): string {
+	return `,${quote(key)}:`;
+}
+
 /** `,"key":value`, or "" when JSON leaves the value out. */
-function field(key: string, value: unknown, limits: StringifyLimits): string {
+export function field(
+	key: string,
+	value: unknown,
+	limits: StringifyLimits,
+	label: string = labelOf(key),
+): string {
 	switch (typeof value) {
 		case "string":
-			return `,${quote(key)}:${quote(value)}`;
+			return label + quote(value);
 		case "number":
-			return `,${quote(key)}:${Number.isFinite(value) ? value : "null"}`;
+			return label + (Number.isFinite(value) ? value : "null");
 		case "boolean":
-			return `,${quote(key)}:${value}`;
+			return label + value;
 		case "undefined":
 			return "";
 		default: {
+			if (value === null) return `${label}null`;
+			if (typeof value === "object" && !("toJSON" in value)) {
+				try {
+					return label + JSON.stringify(value);
+				} catch {
+					// Written by the bounded fallback, below.
+				}
+			}
 			// Under its own key, which a `toJSON(key)` is given.
 			const written = inner(stringifyRecord({ [key]: value }, limits));
 			return written === "" ? "" : `,${written}`;
@@ -223,7 +241,7 @@ function field(key: string, value: unknown, limits: StringifyLimits): string {
 }
 
 /** What a set of line options writes the same way on every line. */
-interface LineTemplate {
+export interface LineTemplate {
 	/** `base`, serialised: `,"pid":4242,"hostname":"web-1"`. */
 	base: string;
 	baseKeys: ReadonlySet<string>;
@@ -232,7 +250,7 @@ interface LineTemplate {
 /** `null`: these options need {@link generalLine}. */
 const templates = new WeakMap<JsonLineOptions, LineTemplate | null>();
 
-function templateOf(options: JsonLineOptions): LineTemplate | null {
+export function templateOf(options: JsonLineOptions): LineTemplate | null {
 	const known = templates.get(options);
 	if (known !== undefined) return known;
 	const { formatters, messageKey, limits } = options;
@@ -256,7 +274,7 @@ function templateOf(options: JsonLineOptions): LineTemplate | null {
 	return template;
 }
 
-function startsWithDigit(key: string): boolean {
+export function startsWithDigit(key: string): boolean {
 	const code = key.charCodeAt(0);
 	return code >= 0x30 && code <= 0x39;
 }

@@ -15,6 +15,13 @@
 
 import { nowIso } from "./clock.js";
 import {
+	directLine,
+	type LineStart,
+	lineStart,
+	takesLines,
+	WRITE_LINE,
+} from "./directLine.js";
+import {
 	E_SPECTRUM_INVALID_STRINGIFY_LIMIT,
 	E_SPECTRUM_UNSUPPORTED_OPTION,
 } from "./errors.js";
@@ -37,6 +44,7 @@ import {
 import { channelsFromConfig } from "./targets.js";
 import type {
 	ChildOptions,
+	LogChannel,
 	LogConfig,
 	LogEntry,
 	LogLevel,
@@ -176,6 +184,24 @@ function serializerBag(
 	return bag;
 }
 
+/**
+ * Say on stderr that a channel lost a line. Every interpolated value is
+ * sanitized — a channel name / message / error carrying CR/LF or ANSI escapes
+ * could otherwise forge log lines here (the fallback bypasses the channel's own
+ * sanitizer).
+ */
+function reportFailure(
+	channel: LogChannel,
+	message: string,
+	err: unknown,
+): void {
+	process.stderr.write(
+		`[Spectrum] Channel '${sanitizeLogValue(channel.name)}' failed for: ${sanitizeLogValue(
+			message,
+		)} — ${sanitizeLogValue(String(err))}\n`,
+	);
+}
+
 export class Logger {
 	#config: LogConfig;
 	#module: string;
@@ -204,12 +230,18 @@ export class Logger {
 	/** The level `#rank` was resolved for, so a dropped call costs one compare. */
 	#rankedLevel: LogLevelWithSilent | undefined;
 	#rank = 0;
+	/** Whether nobody else holds `#bindings`, so its values can be prepared. */
+	#ownsBindings: boolean;
+	/** What every line starts with; `null` when lines need an entry. */
+	#start: LineStart | null | undefined;
+	/** The config's `name` when `#start` was prepared. */
+	#startName: string | undefined;
 
 	constructor(
 		config: LogConfig,
 		module = "app",
 		correlationId?: string,
-		bindings: Record<string, unknown> = {},
+		bindings?: Record<string, unknown>,
 	) {
 		// A migrated config declares `transport.targets`; spectrum writes through
 		// channels. Convert once here so every read path downstream sees only
@@ -219,7 +251,8 @@ export class Logger {
 		this.#config = withChannels(config);
 		this.#module = module;
 		this.#correlationId = correlationId;
-		this.#bindings = bindings;
+		this.#bindings = bindings ?? {};
+		this.#ownsBindings = bindings === undefined;
 		if (this.#config.level !== undefined) assertLogLevel(this.#config.level);
 		for (const value of Object.values(this.#config.modules ?? {})) {
 			assertLogLevel(value);
@@ -318,6 +351,7 @@ export class Logger {
 			nextCorrelation,
 			{ ...this.#bindings, ...rest },
 		);
+		child.#ownsBindings = true;
 		// A child starts where its parent stands now, and moves on its own
 		// afterwards — pino's semantics, and the reason the level cannot live
 		// in the config the two of them share.
@@ -364,6 +398,7 @@ export class Logger {
 	 */
 	setCorrelationId(id: string): void {
 		this.#correlationId = id;
+		this.#start = undefined;
 	}
 
 	log(
@@ -605,9 +640,19 @@ export class Logger {
 		rest: unknown[],
 		viaHook = false,
 	): void {
+		// Kept apart from #emit, and small: the engine can then inline it, and a
+		// dropped call costs neither a call nor its arguments' array.
 		if (!this.isEnabled) return;
 		if (LOG_LEVEL_ORDER[level] < this.#threshold()) return;
+		this.#emit(level, arg0, rest, viaHook);
+	}
 
+	#emit(
+		level: LogLevel,
+		arg0: unknown,
+		rest: unknown[],
+		viaHook: boolean,
+	): void {
 		const hook = this.#config.hooks?.logMethod;
 		if (hook !== undefined && !viaHook) {
 			hook.call(
@@ -619,6 +664,8 @@ export class Logger {
 			);
 			return;
 		}
+
+		if (rest.length < 2 && this.#writeDirect(level, arg0, rest)) return;
 
 		const { message, mergingObject } = this.#resolveArgs(arg0, rest);
 		const merged = this.#withMixin(mergingObject, level);
@@ -658,15 +705,75 @@ export class Logger {
 			try {
 				channel.write(entry);
 			} catch (err) {
-				// Sanitize every interpolated value — a channel name / message /
-				// error carrying CR/LF or ANSI escapes could otherwise forge log
-				// lines here (the fallback bypasses the channel's own sanitizer).
-				process.stderr.write(
-					`[Spectrum] Channel '${sanitizeLogValue(channel.name)}' failed for: ${sanitizeLogValue(
-						message,
-					)} — ${sanitizeLogValue(String(err))}\n`,
-				);
+				reportFailure(channel, message, err);
 			}
 		}
+	}
+
+	/**
+	 * Write a plain call — a message, a message with fields — without building
+	 * an entry, when only JSON channels will see it. `false` when the call or
+	 * the config needs one, with nothing written yet.
+	 */
+	#writeDirect(level: LogLevel, arg0: unknown, rest: unknown[]): boolean {
+		const { channels, mixin, msgPrefix, name } = this.#config;
+		if (
+			channels === undefined ||
+			mixin !== undefined ||
+			this.#redactPaths.length > 0 ||
+			hasLogListeners()
+		) {
+			return false;
+		}
+		const only = rest[0];
+		let message: string;
+		let merged: Record<string, unknown> | undefined;
+		if (typeof arg0 === "string") {
+			message = arg0;
+			if (rest.length === 1) {
+				if (!isMergeableObject(only)) return false;
+				merged = only;
+			}
+		} else if (typeof only === "string" && isMergeableObject(arg0)) {
+			message = only;
+			merged = arg0;
+		} else {
+			return false;
+		}
+		if (msgPrefix !== undefined) message = msgPrefix + message;
+
+		if (this.#start === undefined || this.#startName !== name) {
+			this.#start = this.#ownsBindings
+				? lineStart(
+						this.#lineOptions,
+						this.#module,
+						this.#correlationId,
+						name,
+						this.#bindings,
+						this.#serializers,
+					)
+				: null;
+			this.#startName = name;
+		}
+		if (this.#start === null) return false;
+		for (const channel of channels) {
+			if (!takesLines(channel)) return false;
+		}
+		let line: string | undefined;
+		try {
+			line = directLine(this.#start, level, message, merged);
+		} catch {
+			// The full way reports it, channel by channel.
+			return false;
+		}
+		if (line === undefined) return false;
+		for (const channel of channels) {
+			try {
+				if (takesLines(channel)) channel[WRITE_LINE](line, level);
+			} catch (err) {
+				reportFailure(channel, message, err);
+			}
+		}
+		return true;
 	}
 }

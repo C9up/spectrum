@@ -4,10 +4,11 @@
  * @implements FR57, FR58
  */
 
+import { type LineChannel, TAKES_LINES, WRITE_LINE } from "../directLine.js";
 import { jsonLine, lineOptionsFor } from "../jsonLine.js";
 import { sanitizeLogValue } from "../sanitize.js";
 import { stringifyRecord } from "../stringify.js";
-import type { LogChannel, LogEntry } from "../types.js";
+import type { LogEntry, LogLevel } from "../types.js";
 import { logEntryExtras } from "../types.js";
 
 export interface ConsoleChannelOptions {
@@ -18,7 +19,7 @@ export interface ConsoleChannelOptions {
 	stream?: "stdout" | "stderr";
 }
 
-export class ConsoleChannel implements LogChannel {
+export class ConsoleChannel implements LineChannel {
 	name = "console";
 	#format: "pretty" | "json";
 	readonly #stream: "stdout" | "stderr" | undefined;
@@ -37,6 +38,14 @@ export class ConsoleChannel implements LogChannel {
 		} else {
 			this.#writePretty(entry);
 		}
+	}
+
+	[TAKES_LINES](): boolean {
+		return this.#format === "json" && this.write === builtInWrite;
+	}
+
+	[WRITE_LINE](line: string, level: LogLevel): void {
+		this.#writeToStream(level, line);
 	}
 
 	#writeJson(entry: LogEntry): void {
@@ -116,3 +125,5 @@ export class ConsoleChannel implements LogChannel {
 		}
 	}
 }
+
+const builtInWrite = ConsoleChannel.prototype.write;

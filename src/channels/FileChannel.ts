@@ -25,9 +25,10 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
+import { type LineChannel, TAKES_LINES, WRITE_LINE } from "../directLine.js";
 import { E_SPECTRUM_INVALID_FILE_OPTIONS } from "../errors.js";
 import { jsonLine } from "../jsonLine.js";
-import type { LogChannel, LogEntry } from "../types.js";
+import type { LogEntry } from "../types.js";
 
 export interface FileChannelConfig {
 	/** The file to append to (created, with its directory, if missing). */
@@ -91,7 +92,7 @@ function positiveInteger(
 	return value;
 }
 
-export class FileChannel implements LogChannel {
+export class FileChannel implements LineChannel {
 	name = "file";
 	readonly #filePath: string;
 	/** Whether `#fd` was handed in rather than opened here. */
@@ -155,7 +156,15 @@ export class FileChannel implements LogChannel {
 
 	write(entry: LogEntry): void {
 		if (this.#closed) return;
-		const line = `${jsonLine(entry)}\n`;
+		this[WRITE_LINE](`${jsonLine(entry)}\n`);
+	}
+
+	[TAKES_LINES](): boolean {
+		return this.write === builtInWrite;
+	}
+
+	[WRITE_LINE](line: string): void {
+		if (this.#closed) return;
 		const bytes = Buffer.byteLength(line, "utf8");
 		if (this.#pendingBytes + bytes > this.#maxBuffer) {
 			this.#dropped += 1;
@@ -490,3 +499,5 @@ export class FileChannel implements LogChannel {
 		}
 	};
 }
+
+const builtInWrite = FileChannel.prototype.write;

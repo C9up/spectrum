@@ -17,6 +17,12 @@
 import { ConsoleChannel } from "./channels/ConsoleChannel.js";
 import { FileChannel } from "./channels/FileChannel.js";
 import {
+	type LineChannel,
+	TAKES_LINES,
+	takesLines,
+	WRITE_LINE,
+} from "./directLine.js";
+import {
 	E_SPECTRUM_INVALID_FILE_OPTIONS,
 	E_SPECTRUM_UNKNOWN_LEVEL,
 	E_SPECTRUM_UNSUPPORTED_TARGET,
@@ -27,6 +33,7 @@ import type {
 	LogChannel,
 	LogConfig,
 	LogEntry,
+	LogLevel,
 	LogLevelWithSilent,
 } from "./types.js";
 import {
@@ -133,7 +140,7 @@ export const targets: (() => Targets) & {
  * bodies, tokens, whatever the app logs while it is being debugged — into the
  * file the deployment had scoped down to errors.
  */
-class LeveledChannel implements LogChannel {
+class LeveledChannel implements LineChannel {
 	readonly name: string;
 	readonly #inner: LogChannel;
 	readonly #threshold: number;
@@ -147,6 +154,15 @@ class LeveledChannel implements LogChannel {
 	write(entry: LogEntry): void {
 		if (LOG_LEVEL_ORDER[entry.level] < this.#threshold) return;
 		this.#inner.write(entry);
+	}
+
+	[TAKES_LINES](): boolean {
+		return takesLines(this.#inner);
+	}
+
+	[WRITE_LINE](line: string, level: LogLevel): void {
+		if (LOG_LEVEL_ORDER[level] < this.#threshold) return;
+		if (takesLines(this.#inner)) this.#inner[WRITE_LINE](line, level);
 	}
 
 	/**
@@ -285,7 +301,7 @@ function invalidOption(key: string, type: string, value: unknown): Error {
 }
 
 /** JSON lines to anything with a `write(line)` method. */
-class WritableChannel implements LogChannel {
+class WritableChannel implements LineChannel {
 	readonly name = "destination";
 	readonly #target: LineWritable;
 
@@ -295,6 +311,14 @@ class WritableChannel implements LogChannel {
 
 	write(entry: LogEntry): void {
 		this.#target.write(`${jsonLine(entry)}\n`);
+	}
+
+	[TAKES_LINES](): boolean {
+		return true;
+	}
+
+	[WRITE_LINE](line: string): void {
+		this.#target.write(line);
 	}
 }
 
