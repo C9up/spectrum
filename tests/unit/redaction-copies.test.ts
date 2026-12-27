@@ -132,3 +132,41 @@ describe("spectrum > redaction through accessors", () => {
 		expect(out).toContain('"kept":true');
 	});
 });
+
+describe("spectrum > several paths into the same object", () => {
+	it("censors each of them, the caller's object untouched", () => {
+		const req = { headers: { authorization: "A", cookie: "C", host: "h" } };
+		const out = line(["req.headers.authorization", "req.headers.cookie"], {
+			req,
+		});
+		expect(out).toContain(
+			'"headers":{"authorization":"[Redacted]","cookie":"[Redacted]","host":"h"}',
+		);
+		expect(req.headers).toEqual({ authorization: "A", cookie: "C", host: "h" });
+	});
+
+	it("censors an object only where a path reaches it", () => {
+		const shared = { token: "t", id: 1 };
+		const out = line(["a.token", "a.id"], { a: shared, b: shared });
+		expect(out).toContain('"a":{"token":"[Redacted]","id":"[Redacted]"}');
+		expect(out).toContain('"b":{"token":"t","id":1}');
+	});
+
+	it("never writes to a value a censor function was handed", () => {
+		const kept: unknown[] = [];
+		const capture = new Capture();
+		new Logger({
+			level: "info",
+			channels: [capture],
+			redact: {
+				paths: ["a.b.x", "a.b", "a.b.y"],
+				censor: (value, path) => {
+					if (path.length === 2) kept.push(value);
+					return path.length === 2 ? value : "C";
+				},
+			},
+		}).info({ a: { b: { x: 1, y: 2 } } }, "line");
+		expect(kept).toEqual([{ x: "C", y: 2 }]);
+		expect(capture.entries[0]?.a).toEqual({ b: { x: "C", y: "C" } });
+	});
+});

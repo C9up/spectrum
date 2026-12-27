@@ -32,7 +32,7 @@ import {
 	type JsonLineOptions,
 	resolveLineOptions,
 } from "./jsonLine.js";
-import { type RedactAction, redactPath, redactPathsOf } from "./redact.js";
+import { type RedactAction, redactPaths, redactPathsOf } from "./redact.js";
 import { sanitizeLogValue } from "./sanitize.js";
 import { serializeError } from "./stdSerializers.js";
 import {
@@ -153,11 +153,12 @@ function withChannels(config: LogConfig): LogConfig {
 /** `config.redact`'s censor (or removal), compiled once. */
 function redactAction(redact: LogConfig["redact"]): RedactAction {
 	if (redact === undefined || Array.isArray(redact)) {
-		return { remove: false, censor: () => "[Redacted]" };
+		return { remove: false, custom: false, censor: () => "[Redacted]" };
 	}
 	const censor = redact.censor ?? "[Redacted]";
 	return {
 		remove: redact.remove === true,
+		custom: typeof censor === "function",
 		censor: typeof censor === "function" ? censor : () => censor,
 	};
 }
@@ -627,11 +628,7 @@ export class Logger {
 	}
 
 	#redactValue(value: unknown): unknown {
-		let out = value;
-		for (const tokens of this.#redactPaths) {
-			out = redactPath(out, tokens, this.#redactAction);
-		}
-		return out;
+		return redactPaths(value, this.#redactPaths, this.#redactAction);
 	}
 
 	#write(
@@ -720,7 +717,8 @@ export class Logger {
 		if (
 			channels === undefined ||
 			mixin !== undefined ||
-			this.#redactPaths.length > 0 ||
+			// A custom censor is called path by path, over the whole entry.
+			(this.#redactPaths.length > 0 && this.#redactAction.custom) ||
 			hasLogListeners()
 		) {
 			return false;
@@ -751,6 +749,8 @@ export class Logger {
 						name,
 						this.#bindings,
 						this.#serializers,
+						this.#redactPaths,
+						this.#redactAction,
 					)
 				: null;
 			this.#startName = name;

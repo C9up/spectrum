@@ -52,6 +52,10 @@ const CONFIGS: readonly Partial<LogConfig>[] = [
 	{ serializers: { a: (value) => `<${String(value)}>` } },
 	{ errorKey: "b" },
 	{ redact: ["b"] },
+	{ redact: ["a.b", "*.a", "data.*", "a.c"] },
+	{ redact: { paths: ["*"], censor: "***" } },
+	{ redact: { paths: ["a", "name", "b.a"], remove: true } },
+	{ redact: { paths: ["a.b", "b"], censor: (value) => typeof value } },
 	{ mixin: () => ({ b: "mixed" }) },
 ];
 const BOOM = new Error("boom");

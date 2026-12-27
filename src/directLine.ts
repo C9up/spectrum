@@ -21,6 +21,7 @@ import {
 	templateOf,
 	timeFragment,
 } from "./jsonLine.js";
+import { type RedactAction, redactPaths } from "./redact.js";
 import {
 	isReservedEntryKey,
 	LOG_LEVEL_ORDER,
@@ -60,12 +61,57 @@ export interface LineStart {
 	/** The name and binding keys: a field of the call may replace one in place. */
 	readonly ownKeys: readonly string[];
 	readonly serializers: Record<string, LogSerializer>;
-	/** By key of a call's field, its `,"key":`; `null` when it needs the full way. */
-	readonly labels: Map<string, string | null>;
+	readonly redact: readonly (readonly string[])[];
+	readonly action: RedactAction;
+	/** By key of a call's field; `null` when it needs the full way. */
+	readonly fields: Map<string, FieldPlan | null>;
+}
+
+/** How a call's field is written. */
+interface FieldPlan {
+	/** `,"key":` */
+	readonly label: string;
+	/** The redaction paths that start at this key; `null` for none. */
+	readonly paths: readonly (readonly string[])[] | null;
+	/** Whether the field is left out, whatever its value. */
+	readonly removed: boolean;
 }
 
 /** Keys can come from request data: past this many, new ones are not kept. */
 const MAX_LABELS = 256;
+
+function planOf(
+	key: string,
+	redact: readonly (readonly string[])[],
+	action: RedactAction,
+): FieldPlan {
+	const paths = redact.filter(([first]) => first === key || first === "*");
+	return {
+		label: labelOf(key),
+		paths: paths.length > 0 ? paths : null,
+		removed: action.remove && paths.some((tokens) => tokens.length === 1),
+	};
+}
+
+/** The value as the paths leave it; a path of one segment names the key itself. */
+function redacted(
+	value: unknown,
+	key: string,
+	paths: readonly (readonly string[])[],
+	action: RedactAction,
+): unknown {
+	if (paths.every((tokens) => tokens.length > 1)) {
+		return redactPaths(value, paths, action, 1, key);
+	}
+	let out = value;
+	for (const tokens of paths) {
+		out =
+			tokens.length === 1
+				? action.censor(out, [key])
+				: redactPaths(out, [tokens], action, 1, key);
+	}
+	return out;
+}
 
 /** Whether the full way would write this key somewhere else, or differently. */
 function isSpecial(
@@ -78,6 +124,8 @@ function isSpecial(
 		isReservedEntryKey(key) ||
 		key === "time" ||
 		key === messageKey ||
+		// Redaction paths are applied to what an object's `toJSON` returns.
+		key === "toJSON" ||
 		startsWithDigit(key) ||
 		template.baseKeys.has(key) ||
 		serializers[key] !== undefined
@@ -96,6 +144,8 @@ export function lineStart(
 	name: string | undefined,
 	bindings: Record<string, unknown>,
 	serializers: Record<string, LogSerializer>,
+	redact: readonly (readonly string[])[],
+	action: RedactAction,
 ): LineStart | null {
 	const options = configured ?? DEFAULT_LINE_OPTIONS;
 	const template = templateOf(options);
@@ -105,6 +155,15 @@ export function lineStart(
 		template.base +
 		field("module", module, limits) +
 		field("correlationId", correlationId, limits);
+	const fixedField = (key: string, value: unknown): string => {
+		const { paths, removed } = planOf(key, redact, action);
+		if (removed) return "";
+		return field(
+			key,
+			paths === null ? value : redacted(value, key, paths, action),
+			limits,
+		);
+	};
 	const ownKeys = Object.keys(bindings);
 	if (name !== undefined) {
 		if (
@@ -113,7 +172,7 @@ export function lineStart(
 		) {
 			return null;
 		}
-		fixed += field("name", name, limits);
+		fixed += fixedField("name", name);
 	}
 	for (const key of ownKeys) {
 		const value = bindings[key];
@@ -124,7 +183,7 @@ export function lineStart(
 		) {
 			return null;
 		}
-		fixed += field(key, value, limits);
+		fixed += fixedField(key, value);
 	}
 	if (name !== undefined) ownKeys.push("name");
 	return {
@@ -133,21 +192,23 @@ export function lineStart(
 		fixed,
 		ownKeys,
 		serializers,
-		labels: new Map(),
+		redact,
+		action,
+		fields: new Map(),
 	};
 }
 
-function labelFor(start: LineStart, key: string): string | null {
-	const known = start.labels.get(key);
+function planFor(start: LineStart, key: string): FieldPlan | null {
+	const known = start.fields.get(key);
 	if (known !== undefined) return known;
-	const { options, template, ownKeys, serializers } = start;
-	const label =
+	const { options, template, ownKeys, serializers, redact, action } = start;
+	const plan =
 		isSpecial(key, template, options.messageKey, serializers) ||
 		ownKeys.includes(key)
 			? null
-			: labelOf(key);
-	if (start.labels.size < MAX_LABELS) start.labels.set(key, label);
-	return label;
+			: planOf(key, redact, action);
+	if (start.fields.size < MAX_LABELS) start.fields.set(key, plan);
+	return plan;
 }
 
 /** The line with its newline, or `undefined` when it needs the full way. */
@@ -162,11 +223,17 @@ export function directLine(
 	if (merged !== undefined) {
 		const keys = Object.keys(merged);
 		for (const key of keys) {
-			if (labelFor(start, key) === null) return undefined;
+			if (planFor(start, key) === null) return undefined;
 		}
 		for (const key of keys) {
-			const label = labelFor(start, key) ?? undefined;
-			extras += field(key, merged[key], limits, label);
+			const plan = planFor(start, key);
+			if (plan === null) return undefined;
+			if (plan.removed) continue;
+			let value = merged[key];
+			if (plan.paths !== null) {
+				value = redacted(value, key, plan.paths, start.action);
+			}
+			extras += field(key, value, limits, plan.label);
 		}
 	}
 	return `{"level":${LOG_LEVEL_ORDER[level]}${timeFragment(timestamp, nowIso())}${start.fixed}${extras}${field(messageKey, message, limits)}}\n`;

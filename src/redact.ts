@@ -94,6 +94,32 @@ export function parseRedactPath(path: string): string[] {
 export interface RedactAction {
 	censor: (value: unknown, path: string[]) => unknown;
 	remove: boolean;
+	/**
+	 * Whether `censor` is the application's own function: it is then given the
+	 * path, and may keep the values it was handed.
+	 */
+	custom: boolean;
+}
+
+const NO_TRAIL: readonly string[] = [];
+
+/** Apply every path to a value, in order, without touching the input. */
+export function redactPaths(
+	value: unknown,
+	paths: readonly (readonly string[])[],
+	action: RedactAction,
+	depth = 0,
+	key = "",
+): unknown {
+	// An object several paths match in is copied by the first and written to by
+	// the next ones. Not under a custom censor, which may have kept the copy.
+	const copies =
+		paths.length > 1 && !action.custom ? new Set<object>() : undefined;
+	let out = value;
+	for (const tokens of paths) {
+		out = redactPath(out, tokens, action, depth, key, NO_TRAIL, copies);
+	}
+	return out;
 }
 
 /**
@@ -105,40 +131,68 @@ export interface RedactAction {
  * honest: a path that names nothing leaves the object exactly as it was
  * instead of inventing the key it was looking for.
  */
-export function redactPath(
+function redactPath(
 	node: unknown,
 	tokens: readonly string[],
 	action: RedactAction,
-	depth = 0,
-	trail: readonly string[] = [],
+	depth: number,
+	nodeKey: string,
+	trail: readonly string[],
+	copies: Set<object> | undefined,
 ): unknown {
 	const segment = tokens[depth];
 	if (segment === undefined || node === null || typeof node !== "object") {
 		return node;
 	}
 
-	const view = writtenView(node, trail[trail.length - 1] ?? "");
-	const keys = selectKeys(view, segment);
-	if (keys.length === 0) return node;
-
+	const view = writtenView(node, nodeKey);
 	const isLast = depth === tokens.length - 1;
 	let copy: Record<string, unknown> | unknown[] | null = null;
-	for (const key of keys) {
+
+	const visit = (key: string): void => {
 		const current = readKey(view, key);
-		const path = [...trail, key];
 		if (isLast && action.remove) {
-			copy ??= Array.isArray(view) ? [...view] : copyObject(view);
+			copy ??= ownCopy(view, node, copies);
 			removeKey(copy, key);
-			continue;
+			return;
 		}
+		const path = action.custom ? [...trail, key] : NO_TRAIL;
 		const next = isLast
-			? action.censor(current, path)
-			: redactPath(current, tokens, action, depth + 1, path);
-		if (next === current) continue;
-		copy ??= Array.isArray(view) ? [...view] : copyObject(view);
+			? action.censor(current, [...path])
+			: redactPath(current, tokens, action, depth + 1, key, path, copies);
+		if (next === current) return;
+		copy ??= ownCopy(view, node, copies);
 		writeKey(copy, key, next);
+	};
+
+	if (segment === "*") {
+		for (const key of Object.keys(view)) visit(key);
+	} else if (Object.hasOwn(view, segment)) {
+		// Only a key the object really has: `in` would answer for `toString` and
+		// turn a redaction into an invented field.
+		visit(segment);
 	}
 	return copy ?? node;
+}
+
+/** The copy to write to: the view itself when an earlier path made it. */
+function ownCopy(
+	view: object,
+	node: object,
+	copies: Set<object> | undefined,
+): Record<string, unknown> | unknown[] {
+	if (copies?.has(view) && (Array.isArray(view) || isRecord(view))) return view;
+	const copy = Array.isArray(view) ? [...view] : copyObject(view);
+	// A `toJSON` could hand its copy out under several keys, so an object that
+	// has one is copied again by each path.
+	if (copies !== undefined && view === node && !("toJSON" in copy)) {
+		copies.add(copy);
+	}
+	return copy;
+}
+
+function isRecord(value: object): value is Record<string, unknown> {
+	return !Array.isArray(value);
 }
 
 /**
@@ -178,19 +232,6 @@ function removeKey(
 }
 
 /**
- * The own keys a path segment selects.
- *
- * `*` takes every one of them — on an array too, whose own keys are its
- * indices, which is what makes `users[*].token` reach into a list. Anything
- * else takes that single key, and only if the object really has it: `in` would
- * answer for `toString` and turn a redaction into an invented field.
- */
-function selectKeys(node: object, segment: string): string[] {
-	if (segment === "*") return Object.keys(node);
-	return Object.hasOwn(node, segment) ? [segment] : [];
-}
-
-/**
  * A shallow copy that is still what the original was.
  *
  * A spread made a plain object: the class prototype went, and its `toJSON`
@@ -200,8 +241,16 @@ function selectKeys(node: object, segment: string): string[] {
  * setter on the prototype is not run against the copy.
  */
 function copyObject(node: object): Record<string, unknown> {
+	const prototype = Reflect.getPrototypeOf(node);
+	if (prototype === Object.prototype) {
+		try {
+			return { ...node };
+		} catch {
+			// A getter threw: copied key by key, below.
+		}
+	}
 	const copy: Record<string, unknown> = {};
-	Reflect.setPrototypeOf(copy, Reflect.getPrototypeOf(node));
+	Reflect.setPrototypeOf(copy, prototype);
 	for (const key of Object.keys(node)) {
 		Object.defineProperty(copy, key, {
 			value: readKey(node, key),
@@ -238,6 +287,11 @@ function writeKey(
 	if (Array.isArray(node)) {
 		const index = Number(key);
 		if (Number.isInteger(index)) node[index] = value;
+		return;
+	}
+	if (Object.hasOwn(node, key)) {
+		// The copy's own field: no setter can be behind it.
+		node[key] = value;
 		return;
 	}
 	Object.defineProperty(node, key, {
