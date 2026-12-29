@@ -23,8 +23,7 @@ export interface FakeLoggerPredicate {
 }
 
 export type FakeLoggerPredicateArg =
-	| FakeLoggerPredicate
-	| ((entry: LogEntry) => boolean);
+	FakeLoggerPredicate | ((entry: LogEntry) => boolean);
 
 export class FakeLogger implements LogChannel {
 	readonly name = "fake";

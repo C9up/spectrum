@@ -31,11 +31,7 @@ import {
  * fragment to append (`,"time":…`), as upstream's time functions do.
  */
 export type TimestampOption =
-	| "epoch"
-	| "iso"
-	| "unix"
-	| boolean
-	| (() => string);
+	"epoch" | "iso" | "unix" | boolean | (() => string);
 
 export interface LineFormatters {
 	/** The level's part of the line. Default `{ level: <number> }`. */
